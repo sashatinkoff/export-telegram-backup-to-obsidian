@@ -134,6 +134,15 @@ function buildSyncForm(el, plugin, { redraw }) {
 
   new Setting(el).setName('Синхронизировать сейчас').setDesc('Выгрузка из Telegram за выбранный период и импорт. Ход выполнения виден в окне импорта.')
     .addButton((b) => b.setButtonText('Синхронизировать').setCta().onClick(() => plugin.runSync()));
+  let inspectId = '';
+  new Setting(el).setName('Проверить сообщение')
+    .setDesc('Номер сообщения (id) в выбранном чате: журнал покажет, что именно отдаёт Telegram (тип, текст, блоки rich_message). Нужно для разбора пропущенных постов.')
+    .addText((t) => t.setPlaceholder('например 7143').onChange((v) => { inspectId = v.trim(); }))
+    .addButton((b) => b.setButtonText('Проверить').onClick(async () => {
+      if (!/^\d+$/.test(inspectId)) { new Notice('Введите номер сообщения цифрами'); return; }
+      showLog(`Проверка сообщения ${inspectId}…`);
+      await guard(() => plugin.tgInspect(inspectId, showLog));
+    }));
   new Setting(el).setName('Журнал')
     .setDesc('Текст можно выделить и скопировать вручную или кнопкой.')
     .addButton((b) => b.setButtonText('Копировать журнал').onClick(async () => { new Notice(await copyText(lines.join('\n')) ? 'Журнал скопирован' : 'Не удалось скопировать: выделите текст вручную'); }))

@@ -425,6 +425,17 @@ module.exports = class TelegramImportPlugin extends Plugin {
     return who;
   }
 
+  // Показывает, что Telegram отдаёт по одному сообщению (для разбора пропущенных постов)
+  async tgInspect(id, onLog) {
+    const env = await this.tgEnv();
+    if (!this.settings.tgChat) throw new Error('Сначала выберите чат');
+    const r = await tgsync.runPy({
+      python: env.python, script: env.script, args: ['inspect', '--session', tgsync.sessionPath(), '--chat', String(this.settings.tgChat), '--id', String(parseInt(id, 10))], env: env.env,
+      onEvent: (ev) => { if (ev.event === 'log' && onLog) onLog(ev.message); },
+    });
+    if (r.error) throw new Error(r.error);
+  }
+
   // Список чатов аккаунта для выбора
   async tgChats() {
     const env = await this.tgEnv();
@@ -507,6 +518,7 @@ module.exports = class TelegramImportPlugin extends Plugin {
       if (r.error || !r.last) throw new Error(r.error || 'Выгрузка не завершилась');
       hooks().stage('unpack', { state: 'done', label: '' });
       this.log(`Выгружено сообщений: ${r.last.messages} (просмотрено ${r.last.scanned}), файлов: ${r.last.media}${r.last.skipped ? `, пропущено ${r.last.skipped}` : ''}`);
+      if (r.last.unsupported && r.last.unsupported.length) this.log(`Не выгружены сообщения, содержимое которых API не отдал: ${r.last.unsupported.join(', ')}. Выгрузите их из Telegram Desktop и импортируйте файл: заметки совпадут по дате`, 'warn');
       if (!r.last.messages) throw new Error('За выбранный период в чате нет новых сообщений');
     };
 

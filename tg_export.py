@@ -213,13 +213,147 @@ def forwarded_from(msg):
     return None
 
 
-def convert_message(msg, chat_title='', media_rel=None):
+# ---------------------------------------------------------------- «богатые» посты (rich_message, Telethon 1.45+)
+
+HASHTAG_RE = re.compile(r'#\w+', re.UNICODE)
+WRAP_TEXT = {  # узлы форматирования Telethon -> типы текстовых узлов Telegram Desktop
+    'TextBold': 'bold', 'TextItalic': 'italic', 'TextUnderline': 'underline', 'TextStrike': 'strikethrough',
+    'TextFixed': 'code', 'TextMarked': 'marked', 'TextSubscript': 'subscript', 'TextSuperscript': 'superscript',
+}
+
+
+def rich_text(node):
+    """Узел RichText Telethon -> текстовый узел формата result.json Telegram Desktop."""
+    name = type(node).__name__
+    if node is None or name == 'TextEmpty':
+        return {'type': 'empty'}
+    if name == 'TextPlain':
+        text = node.text or ''
+        parts, pos = [], 0
+        for m in HASHTAG_RE.finditer(text):
+            if m.start() > pos:
+                parts.append({'type': 'plain', 'text': text[pos:m.start()]})
+            parts.append({'type': 'hashtag', 'text': {'type': 'plain', 'text': m.group(0)}})
+            pos = m.end()
+        if not parts:
+            return {'type': 'plain', 'text': text}
+        if pos < len(text):
+            parts.append({'type': 'plain', 'text': text[pos:]})
+        return {'type': 'concat', 'text': parts}
+    if name == 'TextConcat':
+        return {'type': 'concat', 'text': [rich_text(t) for t in getattr(node, 'texts', [])]}
+    if name in WRAP_TEXT:
+        return {'type': WRAP_TEXT[name], 'text': rich_text(node.text)}
+    if name == 'TextUrl':
+        return {'type': 'text_link', 'href': node.url, 'text': rich_text(node.text)}
+    if name == 'TextEmail':
+        return {'type': 'text_link', 'href': 'mailto:' + node.email, 'text': rich_text(node.text)}
+    inner = getattr(node, 'text', None)
+    if isinstance(inner, str):
+        return {'type': 'plain', 'text': inner}
+    return rich_text(inner) if inner is not None else {'type': 'empty'}
+
+
+HEADING_LEVEL = {'PageBlockTitle': 1, 'PageBlockHeader': 1, 'PageBlockSubtitle': 2, 'PageBlockSubheader': 2}
+
+
+def rich_blocks(blocks, photos):
+    """Блоки PageBlock* Telethon -> блоки формата Telegram Desktop. photos: {photo_id: путь в выгрузке}."""
+    out = []
+    for b in blocks or []:
+        name = type(b).__name__
+        m = re.fullmatch(r'PageBlockHeading(\d)', name)
+        if name in HEADING_LEVEL or m:
+            out.append({'type': 'heading', 'level': HEADING_LEVEL.get(name) or int(m.group(1)), 'text': rich_text(b.text)})
+        elif name == 'PageBlockParagraph':
+            out.append({'type': 'paragraph', 'text': rich_text(b.text)})
+        elif name == 'PageBlockDivider':
+            out.append({'type': 'divider'})
+        elif name == 'PageBlockFooter':
+            out.append({'type': 'footer', 'text': rich_text(b.text)})
+        elif name in ('PageBlockBlockquote', 'PageBlockPullquote'):
+            out.append({'type': 'quote', 'text': rich_text(b.text), 'caption': {'text': rich_text(getattr(b, 'caption', None))}})
+        elif name in ('PageBlockList', 'PageBlockOrderedList'):
+            items = []
+            for i, it in enumerate(b.items, 1):
+                item = {'blocks': rich_blocks(it.blocks, photos)} if hasattr(it, 'blocks') else {'text': rich_text(getattr(it, 'text', None))}
+                if name == 'PageBlockOrderedList':
+                    num = re.sub(r'[.)\s]+$', '', str(getattr(it, 'num', '') or ''))
+                    item['num'] = int(num) if num.isdigit() else i
+                items.append(item)
+            out.append({'type': 'list', 'kind': 'ordered' if name == 'PageBlockOrderedList' else 'bullet', 'items': items})
+        elif name == 'PageBlockPreformatted':
+            out.append({'type': 'paragraph', 'text': {'type': 'code', 'text': rich_text(b.text)}})
+        elif name == 'PageBlockPhoto':
+            rel = photos.get(b.photo_id)
+            if rel:
+                cap = getattr(getattr(b, 'caption', None), 'text', None)
+                out.append({'type': 'photo', 'photo': rel, 'caption': {'text': rich_text(cap)}})
+            else:
+                log(f'Фото {b.photo_id} из «богатого» поста не скачано и в заметку не попало', 'warn')
+        elif name == 'PageBlockDetails':
+            out.append({'type': 'details', 'title': rich_text(b.title), 'open': bool(getattr(b, 'open', False)), 'blocks': rich_blocks(b.blocks, photos)})
+        elif name == 'PageBlockTable':
+            rows = [{'cells': [{'text': rich_text(getattr(c, 'text', None))} for c in getattr(r, 'cells', [])]} for r in b.rows]
+            out.append({'type': 'table', 'title': rich_text(b.title), 'rows': rows})
+        elif hasattr(b, 'text'):
+            out.append({'type': 'paragraph', 'text': rich_text(b.text)})
+        else:
+            log(f'Блок «{name}» из «богатого» поста пока не поддерживается и пропущен', 'warn')
+    return out
+
+
+async def rich_photos(client, msg, args, taken, state, max_bytes):
+    """Скачивает фото «богатого» поста. Возвращает {photo_id: путь в выгрузке}."""
+    result = {}
+    rich = getattr(msg, 'rich_message', None)
+    if not rich or not args.media:
+        return result
+    for n, photo in enumerate(getattr(rich, 'photos', None) or []):
+        key = f'{msg.id}:{getattr(photo, "id", n)}'
+        rel = state.setdefault('messages', {}).get(key)
+        if not rel:
+            stem = f'photo_{msg.id}' if n == 0 else f'photo_{msg.id}_{n}'
+            rel = f'photos/{stem}@{stamp(msg.date)}.jpg'
+            while taken.get(rel, key) != key:
+                rel = rel.replace('.jpg', '_.jpg')
+        abs_path = os.path.join(args.out, *rel.split('/'))
+        if not os.path.exists(abs_path):
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            try:
+                got = await download(client, photo, abs_path)
+            except Exception as e:  # noqa: BLE001
+                got = None
+                log(f'Не удалось скачать фото поста {msg.id}: {e}', 'warn')
+            if not got:
+                continue
+        taken[rel] = key
+        state['messages'][key] = rel
+        result[getattr(photo, 'id', n)] = rel
+    return result
+
+
+def rich_message_json(msg, photo_paths):
+    rich = getattr(msg, 'rich_message', None)
+    blocks = rich_blocks(getattr(rich, 'blocks', None), photo_paths) if rich else []
+    if not blocks:
+        return None
+    return {'rtl': bool(getattr(rich, 'rtl', False)), 'part': bool(getattr(rich, 'part', False)), 'blocks': blocks}
+
+
+def is_service(msg):
+    """Служебное сообщение (создан канал, закреплено…) или пустое: в заметки не попадает и не считается потерянным."""
+    return type(msg).__name__ in ('MessageService', 'MessageEmpty') or getattr(msg, 'action', None) is not None
+
+
+def convert_message(msg, chat_title='', media_rel=None, rich_paths=None):
     """Сообщение Telethon -> словарь в формате result.json Telegram Desktop. None — сообщение пропускаем."""
-    if type(msg).__name__ in ('MessageService', 'MessageEmpty'):
+    if is_service(msg):
         return None
     entities = build_entities(getattr(msg, 'raw_text', None) or getattr(msg, 'message', '') or '', getattr(msg, 'entities', None))
     kind = media_kind(msg)
-    if not entities and not (media_rel and kind):
+    rich = None if entities else rich_message_json(msg, rich_paths or {})  # текст пустой, а содержимое в блоках rich_message
+    if not entities and not rich and not (media_rel and kind):
         return None
     out = {
         'id': msg.id,
@@ -244,6 +378,9 @@ def convert_message(msg, chat_title='', media_rel=None):
         else:
             out['file'] = media_rel
             out['media_type'] = kind
+    if rich:
+        out['rich_message'] = rich
+        return out
     out['text'] = text_field(entities)
     out['text_entities'] = entities
     return out
@@ -570,6 +707,12 @@ async def cmd_export(args):
         entity = await client.get_entity(chat)
         title = person_name(entity) or str(chat)
         log(f'Чат: {title}')
+        try:
+            import telethon
+            from telethon.tl.alltlobjects import LAYER
+            log(f'Telethon {telethon.__version__}, слой API {LAYER}')
+        except Exception:  # noqa: BLE001
+            pass
         total = None
         if since is None and until is None:
             try:
@@ -580,6 +723,7 @@ async def cmd_export(args):
         if since is not None:
             kwargs['offset_date'] = (since - datetime.timedelta(seconds=1)).astimezone(datetime.timezone.utc)
         messages = []
+        unsupported = []
         done = media_n = skipped = 0
         max_bytes = int(args.max_media_mb * 1024 * 1024) if args.max_media_mb else 0
         async for msg in client.iter_messages(entity, **kwargs):
@@ -614,9 +758,15 @@ async def cmd_export(args):
                     if rel:
                         taken[rel] = msg.id
                         state.setdefault('messages', {})[str(msg.id)] = rel
-            item = convert_message(msg, title, rel)
+            rich_paths = await rich_photos(client, msg, args, taken, state, max_bytes) if getattr(msg, 'rich_message', None) else None
+            item = convert_message(msg, title, rel, rich_paths)
             if item:
                 messages.append(item)
+            elif not is_service(msg) and not kind:
+                # Не молча: сообщение без текста и без скачанного файла (например, новый тип поста, который API старой версии не отдаёт)
+                media_name = type(getattr(msg, 'media', None)).__name__
+                unsupported.append(msg.id)
+                log(f'Сообщение {msg.id} от {to_local(msg.date).strftime("%Y-%m-%d %H:%M:%S")} пропущено: API не отдал текст (тип вложения: {media_name}, поле rich_message: {"есть, но пустое" if hasattr(msg, "rich_message") and not getattr(msg, "rich_message", None) else ("нет" if not hasattr(msg, "rich_message") else "есть")}). Если Telethon старее 1.45 (не знает «богатые» посты), нажмите «Установить Telethon» на вкладке «Telegram API»: он обновится. Иначе выгрузите пост из Telegram Desktop и импортируйте файл: заметка совпадёт по дате', 'warn')
             if done % 25 == 0:
                 emit(event='progress', done=done, total=total, label=to_local(msg.date).strftime('%Y-%m-%d'))
         emit(event='progress', done=done, total=total or done, label='')
@@ -627,8 +777,62 @@ async def cmd_export(args):
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, os.path.join(args.out, 'result.json'))
-        emit(event='done', messages=len(messages), scanned=done, media=media_n, skipped=skipped, out=args.out,
+        emit(event='done', messages=len(messages), scanned=done, media=media_n, skipped=skipped, unsupported=unsupported[:50], out=args.out,
              first=messages[0]['date'] if messages else None, last=messages[-1]['date'] if messages else None)
+        return 0
+    finally:
+        await client.disconnect()
+
+
+def _plain(o, depth=0):
+    """Объект Telethon -> простые данные для показа (байты сокращаются)."""
+    if depth > 6:
+        return '…'
+    if isinstance(o, (bytes, bytearray)):
+        return f'<{len(o)} байт>'
+    if isinstance(o, (list, tuple)):
+        return [_plain(x, depth + 1) for x in o[:30]]
+    if isinstance(o, dict):
+        return {k: _plain(v, depth + 1) for k, v in o.items() if k != 'access_hash'}
+    if hasattr(o, 'to_dict'):
+        return _plain(o.to_dict(), depth)
+    if isinstance(o, (str, int, float, bool)) or o is None:
+        return o
+    return str(o)
+
+
+async def cmd_inspect(args):
+    """Показывает, что именно Telegram отдаёт по сообщению (для разбора пропущенных постов)."""
+    api_id, api_hash = credentials()
+    client = make_client(args.session, api_id, api_hash)
+    try:
+        if not await require_login(client):
+            return 3
+        chat = int(args.chat) if re.fullmatch(r'-?\d+', args.chat) else args.chat
+        entity = await client.get_entity(chat)
+        try:
+            import telethon
+            from telethon.tl.alltlobjects import LAYER
+            log(f'Telethon {telethon.__version__}, слой API {LAYER}')
+        except Exception:  # noqa: BLE001
+            pass
+        msg = await client.get_messages(entity, ids=args.id)
+        if not msg:
+            log(f'Сообщение {args.id} не найдено (удалено или нет доступа)', 'warn')
+            return 0
+        log(f'Класс: {type(msg).__name__}; дата: {msg.date}; текст: {len(getattr(msg, "message", "") or "")} символов')
+        log(f'media: {type(getattr(msg, "media", None)).__name__}; action: {type(getattr(msg, "action", None)).__name__}')
+        has = hasattr(msg, 'rich_message')
+        rich = getattr(msg, 'rich_message', None)
+        log(f'поле rich_message: {"нет у объекта Telethon" if not has else ("пусто" if not rich else "есть")}')
+        if rich:
+            blocks = getattr(rich, 'blocks', None) or []
+            log('блоки: ' + ', '.join(type(b).__name__ for b in blocks))
+            log(f'фото: {len(getattr(rich, "photos", None) or [])}, документы: {len(getattr(rich, "documents", None) or [])}')
+            log('Конвертация: ' + json.dumps(_plain(rich_message_json(msg, {})), ensure_ascii=False)[:1500])
+        else:
+            raw = getattr(msg, 'original_message', None)
+            log('Сырые данные: ' + json.dumps(_plain(raw), ensure_ascii=False, default=str)[:1500])
         return 0
     finally:
         await client.disconnect()
@@ -649,10 +853,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='cmd', required=True)
     sub.add_parser('check')
-    for name in ('login', 'chats', 'export'):
+    for name in ('login', 'chats', 'export', 'inspect'):
         s = sub.add_parser(name)
         s.add_argument('--session', required=True, help='путь к файлу сессии (без .session)')
     sub.choices['login'].add_argument('--qr', action='store_true', help='войти по QR-коду вместо кода из сообщения')
+    i = sub.choices['inspect']
+    i.add_argument('--chat', required=True)
+    i.add_argument('--id', type=int, required=True, help='номер сообщения')
     e = sub.choices['export']
     e.add_argument('--chat', required=True, help='@имя, ссылка, номер телефона или числовой id')
     e.add_argument('--out', required=True, help='папка выгрузки (result.json и медиа)')
@@ -665,7 +872,7 @@ def main(argv=None):
     try:
         if args.cmd == 'check':
             return cmd_check(args)
-        runner = {'login': cmd_login, 'chats': cmd_chats, 'export': cmd_export}[args.cmd]
+        runner = {'login': cmd_login, 'chats': cmd_chats, 'export': cmd_export, 'inspect': cmd_inspect}[args.cmd]
         return asyncio.run(runner(args))
     except SystemExit as e:
         if isinstance(e.code, str):
