@@ -272,7 +272,7 @@ def rich_blocks(blocks, photos):
         elif name == 'PageBlockFooter':
             out.append({'type': 'footer', 'text': rich_text(b.text)})
         elif name in ('PageBlockBlockquote', 'PageBlockPullquote'):
-            out.append({'type': 'quote', 'text': rich_text(b.text), 'caption': {'text': rich_text(getattr(b, 'caption', None))}})
+            out.append({'type': 'quote', 'text': rich_text(b.text), 'caption': rich_text(getattr(b, 'caption', None))})
         elif name in ('PageBlockList', 'PageBlockOrderedList'):
             items = []
             for i, it in enumerate(b.items, 1):
