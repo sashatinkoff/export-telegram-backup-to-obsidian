@@ -271,6 +271,8 @@ def rich_blocks(blocks, photos):
             out.append({'type': 'divider'})
         elif name == 'PageBlockFooter':
             out.append({'type': 'footer', 'text': rich_text(b.text)})
+        elif name == 'PageBlockBlockquoteBlocks':
+            out.append({'type': 'quote', 'blocks': rich_blocks(b.blocks, photos), 'caption': rich_text(getattr(b, 'caption', None))})
         elif name in ('PageBlockBlockquote', 'PageBlockPullquote'):
             out.append({'type': 'quote', 'text': rich_text(b.text), 'caption': rich_text(getattr(b, 'caption', None))})
         elif name in ('PageBlockList', 'PageBlockOrderedList'):
