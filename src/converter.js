@@ -45,17 +45,24 @@ const attrLines = (list) => list.map((a) => ({
 }));
 
 class TelegramConverter {
-  constructor({ yandexApiKey = '', dateFormat = '', threshold = 120, convertTags = true, customAttrs = [] } = {}) {
+  constructor({ yandexApiKey = '', dateFormat = '', threshold = 120, fileNameSuffix = '', convertTags = true, customAttrs = [] } = {}) {
     this.customAttrs = normalizeCustomAttrs(customAttrs);
     this.convertTags = convertTags; // хэштеги -> tags в шапке (иначе остаются в тексте)
     this.yandexApiKey = yandexApiKey;
     this.dateFormat = dateFormat;
-    this.threshold = threshold;
-    this.mediaNames = null; // Map «путь в архиве -> итоговое имя файла» (после раскладки/конвертации)
+    this.threshold = Math.max(0, Number(threshold) || 0);
+    // Суффикс — часть имени файла, но не может содержать разделители пути или управляющие символы.
+    this.fileNameSuffix = String(fileNameSuffix || '').trim().replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-');
+    this.mediaNames = null; // Map «путь в архиве -> путь файла относительно папки назначения»
+    this.mediaRoot = ''; // путь папки назначения относительно корня хранилища
     this._media = [];
   }
 
   setMediaNames(map) { this.mediaNames = map; }
+
+  setMediaRoot(root) {
+    this.mediaRoot = String(root || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  }
 
   formatHeaderDate(dt) {
     if (this.dateFormat) return formatDate(this.dateFormat, dt);
@@ -64,7 +71,7 @@ class TelegramConverter {
 
   getFileName(message) {
     const dt = parseDate(message.date);
-    return `${dt.y}-${pad2(dt.mo)}-${pad2(dt.d)} ${pad2(dt.H)}-${pad2(dt.M)}-${pad2(dt.S)}.md`;
+    return `${dt.y}-${pad2(dt.mo)}-${pad2(dt.d)} ${pad2(dt.H)}-${pad2(dt.M)}-${pad2(dt.S)}${this.fileNameSuffix}.md`;
   }
 
   // Относительный путь заметки внутри папки назначения: notes/2026/2026-09-September/<имя>.md
@@ -77,25 +84,69 @@ class TelegramConverter {
   // ---------- группировка сообщений в посты ----------
 
   getPosts(jsonData) {
-    const messages = jsonData.messages || [];
-    const times = messages.map((m) => parseDate(m.date).ts);
+    const messages = Array.isArray(jsonData && jsonData.messages) ? jsonData.messages : [];
     const posts = [];
-    let start = 0;
 
-    while (start < messages.length) {
-      const group = [messages[start]];
-      let prev = times[start];
-      let idx = start + 1;
+    // Ноль — отдельный режим, а не временной порог: каждое сообщение становится своей заметкой,
+    // даже если даты совпадают до секунды или сообщения в JSON идут не по порядку.
+    if (this.threshold === 0) {
+      for (const message of messages) posts.push(this.processGroup([message]));
+    } else {
+      const times = messages.map((m) => parseDate(m.date).ts);
+      let start = 0;
 
-      while (idx < messages.length) {
-        if (times[idx] - prev >= this.threshold) break;
-        group.push(messages[idx]);
-        prev = times[idx];
-        idx++;
+      while (start < messages.length) {
+        const group = [messages[start]];
+        let prev = times[start];
+        let idx = start + 1;
+
+        while (idx < messages.length) {
+          if (times[idx] - prev >= this.threshold) break;
+          group.push(messages[idx]);
+          prev = times[idx];
+          idx++;
+        }
+
+        posts.push(this.processGroup(group));
+        start = idx;
       }
+    }
 
-      posts.push(this.processGroup(group));
-      start = idx;
+    const chatId = jsonData && (jsonData.id !== undefined ? jsonData.id : jsonData.chat_id);
+    for (const post of posts) {
+      const messageId = post.id === null || post.id === undefined ? '' : String(post.id);
+      if (messageId) post.telegramId = chatId !== null && chatId !== undefined && chatId !== '' ? `${chatId}:${messageId}` : messageId;
+    }
+    return this.makeFileNamesUnique(posts);
+  }
+
+  // Несколько сообщений могут иметь одну дату с точностью до секунды. В таком случае
+  // добавляем ID сообщения ко всем совпавшим именам, чтобы импорт не записывал их в один файл.
+  makeFileNamesUnique(posts) {
+    const counts = new Map();
+    for (const post of posts) counts.set(post.fileName, (counts.get(post.fileName) || 0) + 1);
+
+    const reserved = new Set([...counts].filter(([, count]) => count === 1).map(([name]) => name));
+    const claimed = new Set();
+
+    for (let i = 0; i < posts.length; i++) {
+      const post = posts[i];
+      const original = post.fileName;
+      if (counts.get(original) > 1) {
+        const suffix = this.fileNameSuffix;
+        const stem = original.replace(/\.md$/i, '');
+        const base = suffix && stem.endsWith(suffix) ? stem.slice(0, -suffix.length) : stem;
+        const rawId = post.id === null || post.id === undefined || post.id === '' ? String(i + 1) : String(post.id);
+        const id = rawId.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-') || String(i + 1);
+        let candidate = `${base}_${id}${suffix}.md`;
+        let n = 2;
+        while (reserved.has(candidate) || claimed.has(candidate)) {
+          candidate = `${base}_${id}_${n}${suffix}.md`;
+          n++;
+        }
+        post.fileName = candidate;
+      }
+      claimed.add(post.fileName);
     }
     return posts;
   }
@@ -257,24 +308,31 @@ class TelegramConverter {
     else if (field === null || field === undefined) filePath = '';
     else filePath = String(field);
 
-    const slash = filePath.lastIndexOf('/');
-    let fileName = slash >= 0 ? filePath.slice(slash + 1) : filePath;
-    if (!fileName) return '';
+    filePath = String(filePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!filePath) return '';
     if (!this._media.includes(filePath)) this._media.push(filePath);
-    const mapped = this.mediaNames && this.mediaNames.get(filePath);
-    if (mapped) fileName = mapped;
 
-    const ext = fileName.includes('.') ? fileName.split('.').pop().toLowerCase() : '';
-    if (['photo', 'sticker', 'animation'].includes(mediaType) || ['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext)) {
-      return `![](${fileName})`;
+    // Если копирование медиа включено, используем только реально разрешённый путь из copyArchive.
+    // Это не позволяет создать заведомо битую ссылку на файл, который не удалось скопировать.
+    let relativePath = filePath;
+    if (this.mediaNames instanceof Map) {
+      if (!this.mediaNames.has(filePath)) return '';
+      relativePath = this.mediaNames.get(filePath);
     }
-    if (mediaType === 'video' || mediaType === 'animation' || ['mp4', 'mov', 'm4v', 'ogg'].includes(ext)) {
-      return `![[${fileName}]]`;
-    }
-    if (mediaType === 'audio' || ['mp3', 'ogg', 'm4a'].includes(ext)) {
-      return `![[${fileName}]]`;
-    }
-    return `[[${fileName}]]`;
+    relativePath = String(relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!relativePath) return '';
+
+    // Obsidian wikilinks разрешаются от корня хранилища. Заметки находятся глубже — в notes/YYYY/Month,
+    // поэтому обычный Markdown-путь/голое имя не находили вложения. Путь включает и папку назначения.
+    const vaultPath = [this.mediaRoot, relativePath].filter(Boolean).join('/').replace(/\\/g, '/');
+    const ext = vaultPath.includes('.') ? vaultPath.split('.').pop().toLowerCase() : '';
+    const isImage = ['photo', 'sticker'].includes(mediaType)
+      || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp', 'heic', 'heif'].includes(ext);
+    const isPlayable = ['video', 'voice', 'audio', 'animation'].includes(mediaType)
+      || ['mp4', 'mov', 'm4v', 'webm', 'mkv', 'ogg', 'oga', 'opus', 'mp3', 'm4a', 'wav', 'flac', 'aac'].includes(ext);
+
+    if (isImage || isPlayable) return `![[${vaultPath}]]`;
+    return `[[${vaultPath}]]`;
   }
 
   // ---------- rich_message (структурированные блоки) ----------
@@ -507,10 +565,23 @@ class TelegramConverter {
     const tags = this.convertTags ? post.hashTags.slice() : [];
     if (extraTags) for (const t of extraTags.items) if (!tags.includes(t)) tags.push(t);
     if (tags.length) header += `\ntags: \n${tags.map((t) => `  - ${t}`).join('\n')}`; // «tags: » с пробелом — как у пересчёта ссылок, иначе он переписывал бы каждую новую заметку
-    if (py(post.forwardedFrom)) header += `\nИсточник: ${post.forwardedFrom}`;
+
+    // «Источник» — источник импорта, поэтому всегда остаётся Telegram. Информация о пересылке
+    // хранится отдельно и больше не подменяет атрибут, по которому определяется принадлежность заметки.
+    const forwardedName = 'Переслано от';
+    if (py(post.forwardedFrom) && !custom.some((a) => a.name.toLocaleLowerCase() === forwardedName.toLocaleLowerCase())) {
+      header += `\n${forwardedName}: ${JSON.stringify(String(post.forwardedFrom))}`;
+    }
+
+    // Сообщения могут иметь одинаковую дату до секунды и одинаковую пару Source + Date.
+    // Telegram ID — устойчивый дополнительный ключ для таких случаев, но не замена Source + Date.
+    const telegramIdName = 'Telegram ID';
+    if (post.id !== null && post.id !== undefined && post.id !== '' && !custom.some((a) => a.name.toLocaleLowerCase() === telegramIdName.toLocaleLowerCase())) {
+      header += `\n${telegramIdName}: ${JSON.stringify(String(post.telegramId || post.id))}`;
+    }
+
     for (const a of attrLines(custom)) {
-      if (a.name.toLowerCase() === 'tags') continue;
-      if (a.name === 'Источник' && py(post.forwardedFrom)) continue; // уже есть из Telegram
+      if (a.name.toLowerCase() === 'tags' || a.name.toLocaleLowerCase() === telegramIdName.toLocaleLowerCase()) continue;
       header += `\n${a.lines.join('\n')}`;
     }
     return `${header}\n---`;

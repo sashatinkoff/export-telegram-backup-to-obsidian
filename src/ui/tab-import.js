@@ -500,7 +500,7 @@ class ImportTab {
     const pre = this.plugin.prescan;
     if (!pre || !pre.json) { c.createDiv({ cls: 'tgi-muted', text: 'Сначала выберите архив и дождитесь сканирования.' }); return; }
     const s = this.plugin.settings;
-    const conv = new TelegramConverter({ yandexApiKey: '', dateFormat: s.dateFormat, threshold: Math.max(0, Number(s.mergeThreshold) || 0), convertTags: s.convertTags !== false });
+    const conv = new TelegramConverter({ yandexApiKey: '', dateFormat: s.dateFormat, threshold: Math.max(0, Number(s.mergeThreshold) || 0), fileNameSuffix: s.fileNameSuffix || '', convertTags: s.convertTags !== false });
     const posts = conv.getPosts(pre.json);
     const groups = new Map();
     for (const p of posts) {

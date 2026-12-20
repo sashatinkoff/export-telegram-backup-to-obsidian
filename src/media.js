@@ -114,21 +114,31 @@ async function scanArchive(src) {
   return { dirs, total };
 }
 
-// Даты в именах медиафайлов, уже лежащих в папке назначения (в любых подпапках): ключ даты -> имя файла
+// Даты в именах медиафайлов, уже лежащих в папке назначения: семейство + дата -> путь относительно назначения
+// Ключ даты обязательно включает семейство формата: голосовое сообщение .ogg и фотография .jpg,
+// отправленные в одну секунду, — разные вложения, а не один и тот же файл.
+function dateMediaKey(fileName) {
+  const family = EXT_FAMILY.get(path.extname(fileName).slice(1).toLowerCase());
+  const date = dateKey(fileName);
+  return family && date ? `${family}:${date}` : null;
+}
+
 async function collectDateKeys(root) {
   const keys = new Map();
   const SKIP = new Set(['.obsidian', '.git', '.trash', 'node_modules']);
-  const walk = async (dir) => {
+  const walk = async (dir, rel = '') => {
     let entries;
     try { entries = await fsx.readdir(dir, { withFileTypes: true }); } catch (e) { return; }
     const subdirs = [];
     for (const e of entries) {
-      if (e.isDirectory()) { if (!SKIP.has(e.name)) subdirs.push(path.join(dir, e.name)); } else if (e.isFile() && EXT_FAMILY.has(path.extname(e.name).slice(1).toLowerCase())) {
-        const k = dateKey(e.name);
-        if (k && !keys.has(k)) keys.set(k, e.name);
+      if (e.isDirectory()) {
+        if (!SKIP.has(e.name)) subdirs.push({ abs: path.join(dir, e.name), rel: posixRel(rel, e.name) });
+      } else if (e.isFile()) {
+        const key = dateMediaKey(e.name);
+        if (key && !keys.has(key)) keys.set(key, posixRel(rel, e.name));
       }
     }
-    await Promise.all(subdirs.map(walk));
+    await Promise.all(subdirs.map((item) => walk(item.abs, item.rel)));
   };
   await walk(root);
   return keys;
@@ -137,6 +147,7 @@ async function collectDateKeys(root) {
 const posixRel = (...parts) => parts.filter(Boolean).join('/').replace(/\\/g, '/');
 const baseOf = (p) => p.slice(p.lastIndexOf('/') + 1);
 const dirOf = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+const relativeFrom = (root, file) => path.relative(root, file).split(path.sep).join('/').replace(/^\.\//, '');
 
 // Записывает файл с конвертацией. Возвращает { name, converted, size, saved }: name — итоговое имя (если
 // конвертировать не удалось или результат больше исходного, файл копируется как есть под исходным расширением)
@@ -163,7 +174,7 @@ async function writeConverted(srcFile, dstDir, toName, origName, st, convert) {
 // содержимым под другим именем в той же папке считаются дубликатами и пропускаются.
 // hooks: onProgress(done, total, label), isCancelled(),
 //   plan — Map «путь в архиве -> куда положить» (раскладка по годам, новые имена и расширения), convert — настройки конвертации.
-// Возвращает статистику и resolved: Map «путь в архиве -> имя файла в хранилище» (для ссылок в заметках)
+// Возвращает статистику и resolved: Map «путь в архиве -> путь относительно папки назначения» (для ссылок в заметках)
 async function copyArchive(src, dst, hooks = {}) {
   const stats = { copied: 0, skipped: 0, errors: 0, bytes: 0, converted: 0, saved: 0 };
   const resolved = new Map();
@@ -208,9 +219,15 @@ async function copyArchive(src, dst, hooks = {}) {
     const candidates = [];
     for (const job of jobs) {
       const key = mediaKey(job.toName);
-      const dk = dateKeys ? dateKey(job.name) : null;
-      const found = existingNames.get(job.toName.toLowerCase()) || (key && existingKeys.get(key)) || (dk && dateKeys.get(dk));
-      if (found) { stats.skipped++; resolved.set(job.fromRel, found); advance(1, job.name); } else candidates.push(job);
+      const dk = dateKeys ? dateMediaKey(job.name) : null;
+      const foundInFolder = existingNames.get(job.toName.toLowerCase()) || (key && existingKeys.get(key));
+      const foundByDate = !foundInFolder && dk ? dateKeys.get(dk) : null;
+      if (foundInFolder || foundByDate) {
+        stats.skipped++;
+        // Имена из текущей папки дополняем путём, dateKeys уже хранит путь от корня назначения.
+        resolved.set(job.fromRel, foundByDate || posixRel(toDir, foundInFolder));
+        advance(1, job.name);
+      } else candidates.push(job);
     }
     if (!candidates.length) continue;
 
@@ -237,11 +254,18 @@ async function copyArchive(src, dst, hooks = {}) {
       if (!found && !willConvert) {
         for (const ref of sizeIndex.get(st.size) || []) {
           try {
-            if (await sameContent(job.srcFile, ref)) { found = baseOf(ref.replace(/\\/g, '/')); break; }
+            if (await sameContent(job.srcFile, ref)) { found = relativeFrom(dst, ref); break; }
           } catch (e) { /* не смогли прочитать — считаем файлы разными */ }
         }
       }
-      if (found) { stats.skipped++; resolved.set(job.fromRel, found); advance(1, job.name); continue; }
+      if (found) {
+        stats.skipped++;
+        // На этой стадии found может быть найден по имени в текущей папке или по байтам.
+        const foundRel = found.includes('/') ? found : posixRel(toDir, found);
+        resolved.set(job.fromRel, foundRel);
+        advance(1, job.name);
+        continue;
+      }
 
       existingNames.set(job.toName.toLowerCase(), job.toName);
       if (key) existingKeys.set(key, job.toName);
@@ -255,13 +279,13 @@ async function copyArchive(src, dst, hooks = {}) {
       try {
         if (willConvert) {
           const r = await writeConverted(job.srcFile, dstDir, job.toName, job.name, st, convert);
-          resolved.set(job.fromRel, r.name);
+          resolved.set(job.fromRel, posixRel(toDir, r.name));
           stats.bytes += r.size;
           if (r.converted) { stats.converted++; stats.saved += r.saved; }
         } else {
           await fsx.copyFile(job.srcFile, path.join(dstDir, job.toName));
           await fsx.utimes(path.join(dstDir, job.toName), st.atime, st.mtime).catch(() => {});
-          resolved.set(job.fromRel, job.toName);
+          resolved.set(job.fromRel, posixRel(toDir, job.toName));
           stats.bytes += st.size;
         }
         stats.copied++;
@@ -276,4 +300,4 @@ async function copyArchive(src, dst, hooks = {}) {
   return stats;
 }
 
-module.exports = { dateKey, setMediaByDate, getMediaByDate, setFormatMatching, getFormatMatching, EXT_FAMILY, mediaKey, isThumbnail, sameContent, scanArchive, copyArchive };
+module.exports = { dateKey, dateMediaKey, setMediaByDate, getMediaByDate, setFormatMatching, getFormatMatching, EXT_FAMILY, mediaKey, isThumbnail, sameContent, scanArchive, copyArchive };

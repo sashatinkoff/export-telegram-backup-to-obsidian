@@ -4,53 +4,93 @@ const { path } = require('./platform');
 const { EXT_FAMILY, getFormatMatching, dateKey, getMediaByDate } = require('./media');
 const { parseAttributes, renderHeader, HEADER_REPLACE_RE } = require('./links');
 
-// Имя медиафайла в ссылке, приведённое к виду, не зависящему от:
-//   папки, формата (photo.jpg и photo.webp — один файл),
-//   сквозного номера в имени (photo_1904@… и photo_1905@…: при новом экспорте он сдвигается)
+// Имя медиафайла в ссылке. В новой нормализации учитываются папка и семейство медиа:
+// голосовое .ogg и фотография .jpg с одинаковой датой — разные вложения. Формат внутри семейства
+// (например, jpg -> webp) не важен. Путь важен, чтобы импорт мог исправить старые ссылки без папок.
 function canonMediaName(raw) {
+  let name = raw.trim().replace(/^<|>$/g, '');
+  try { name = decodeURIComponent(name); } catch (e) { /* имя не было закодировано */ }
+  name = name.replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = name.split('/').filter(Boolean);
+  const base = parts.pop() || '';
+  const folder = parts.join('/').toLocaleLowerCase();
+  const ext = path.extname(base);
+  const family = EXT_FAMILY.get(ext.slice(1).toLowerCase());
+  const dk = getMediaByDate() && family ? dateKey(base) : null;
+  if (dk) return `${family}:${folder}:${dk}`;
+  let stem = base;
+  const mode = getFormatMatching();
+  if ((mode === 'kind' && family) || (mode === 'any' && /^\.[a-z0-9]{1,8}$/i.test(ext))) {
+    stem = stem.slice(0, -ext.length);
+  }
+  stem = stem.replace(/_\d+@/, '@').toLocaleLowerCase();
+  return folder ? `${folder}/${stem}` : stem;
+}
+
+// Старая нормализация нужна только для однократной миграции: импорт должен узнать, что старую заметку
+// не редактировали, даже если в ней пока лежит короткая/неверная ссылка на медиа. Новые сравнения
+// используют canonMediaName выше.
+function canonMediaNameLegacy(raw) {
   let name = raw.trim().replace(/^<|>$/g, '');
   try { name = decodeURIComponent(name); } catch (e) { /* имя не было закодировано */ }
   name = name.split('/').pop();
   const dk = getMediaByDate() ? dateKey(name) : null;
-  if (dk) return dk; // переименованные по дате файлы (2026-10-03_09-46-36_001.webp) и исходные из Telegram совпадают
+  if (dk) return dk;
   const ext = path.extname(name);
   const mode = getFormatMatching();
   if ((mode === 'kind' && EXT_FAMILY.has(ext.slice(1).toLowerCase())) || (mode === 'any' && /^\.[a-z0-9]{1,8}$/i.test(ext))) name = name.slice(0, -ext.length);
   return name.replace(/_\d+@/, '@').toLowerCase();
 }
 
-// Встроенные медиа ![](файл) и ![[файл]] считаются одним и тем же, если это один и тот же файл
-function canonMediaRefs(text) {
-  const token = (name) => `⟦медиа:${canonMediaName(name)}⟧`;
+function canonMediaRefsWith(text, canonName) {
+  const token = (name) => `⟦медиа:${canonName(name)}⟧`;
   return text
     .replace(/!\[[^\]\n]*\]\(([^)\n]+)\)/g, (m, target) => (/^https?:/i.test(target.trim()) ? m : token(target)))
     .replace(/!\[\[([^\]\n|]+)(?:\|[^\]\n]*)?\]\]/g, (m, name) => token(name));
+}
+
+function canonMediaRefs(text) {
+  return canonMediaRefsWith(text, canonMediaName);
+}
+
+function canonMediaRefsLegacy(text) {
+  return canonMediaRefsWith(text, canonMediaNameLegacy);
 }
 
 const SPACE_RE = /[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g;
 const ZERO_WIDTH_RE = /[\u200b-\u200d\u2060\ufeff]/g;
 
 // Одна строка без «невидимых» отличий: ссылки на медиа, форма Юникода, особые пробелы, пробелы в конце
-function canonLine(line) {
-  return canonMediaRefs(line).normalize('NFC').replace(SPACE_RE, ' ').replace(ZERO_WIDTH_RE, '').replace(/[ \t]+$/, '');
+function canonLineWith(line, canonRefs) {
+  const k = canonRefs(line).normalize('NFC').replace(SPACE_RE, ' ').replace(ZERO_WIDTH_RE, '').replace(/[ \t]+$/, '');
+  return k;
 }
 
-// Ключ строки для построчного сравнения (diff, слияние): пустая строка цитаты («>») = пустая строка
+function canonLine(line) {
+  return canonLineWith(line, canonMediaRefs);
+}
+
+// Ключ строки для diff и трёхстороннего слияния.
 function lineKey(line) {
   const k = canonLine(line);
   return k === '>' ? '' : k;
 }
 
-// Ключ для сравнения текста целиком: не учитывает «невидимые» отличия (переводы строк, пробелы в конце строк,
-// лишние пустые строки, неразрывные и нулевой ширины пробелы, форму Юникода), пустые строки цитат («>»)
-// и различия в записи ссылок на одни и те же медиафайлы
-function contentKey(body) {
+function contentKeyWith(body, canonRefs) {
   const keys = [];
   for (const line of body.replace(/\r\n?/g, '\n').split('\n')) {
-    const k = canonLine(line);
+    const k = canonLineWith(line, canonRefs);
     if (k !== '>') keys.push(k);
   }
   return keys.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function contentKey(body) {
+  return contentKeyWith(body, canonMediaRefs);
+}
+
+function legacyContentKey(body) {
+  return contentKeyWith(body, canonMediaRefsLegacy);
 }
 
 const countNewlines = (s) => {
@@ -75,6 +115,7 @@ function splitNote(text) {
     header: m ? m[0] : null,
     body,
     key: contentKey(body),
+    legacyKey: legacyContentKey(body),
     offset: countNewlines(text.slice(0, headerLen + leadLen)),
   };
 }
@@ -84,4 +125,4 @@ function renderNote(attrs, body) {
   return body ? `${header}\n\n${body}` : header;
 }
 
-module.exports = { canonMediaName, canonMediaRefs, canonLine, lineKey, contentKey, splitNote, renderNote };
+module.exports = { canonMediaName, canonMediaRefs, canonLine, lineKey, contentKey, legacyContentKey, splitNote, renderNote };

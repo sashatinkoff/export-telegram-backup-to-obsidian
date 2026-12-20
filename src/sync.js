@@ -134,8 +134,9 @@ class NoteSync {
     }
 
     // Текст в Telegram изменился с прошлого импорта
-    if (sha(D.key) === known) {
-      // вы текст не правили: обновляем его, атрибуты оставляем как есть
+    if (sha(D.key) === known || sha(D.legacyKey) === known) {
+      // Вы текст не правили: обновляем его, атрибуты оставляем как есть. legacyKey нужен для
+      // однократного исправления старых коротких ссылок на медиа без папок после обновления плагина.
       await writeText(file, renderNote(mergeAttrs(D.attrs, F.attrs, links, this.ignore), F.body));
       index.set(key, freshHash);
       await originals.remove(key);

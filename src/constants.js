@@ -1,7 +1,7 @@
 'use strict';
 
-const BUILD = '0.5.4 · 2026-10-22';
-const VERSION = '0.9.24';
+const BUILD = '0.5.7 · 2026-12-20';
+const VERSION = '0.9.27';
 
 const VIEW_DASHBOARD = 'telegram-import-dashboard';
 const VIEW_REVIEW = 'telegram-import-review';
@@ -16,6 +16,7 @@ const DEFAULT_SETTINGS = {
   linkNextName: 'Next',           // имя YAML-атрибута со ссылкой на следующую заметку
   recalcForce: true,              // пересчитывать все файлы, а не только те, где нет Back/Next
   mergeThreshold: 120,            // секунд: сообщения ближе друг к другу склеиваются в один пост (0 — не склеивать)
+  fileNameSuffix: '',             // суффикс имени заметки перед .md, например -telegram
   dateFormat: '',                 // пусто = «7 сентября 2026, 09:41»; иначе strftime-строка
   yandexApiKey: '',               // ключ Яндекс Static Maps для превью локаций
   preserveEdits: true,            // не затирать ручные правки заметок: слияние и разбор конфликтов

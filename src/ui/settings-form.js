@@ -56,7 +56,7 @@ function renderSettingsForm(el, plugin, { redraw }) {
       if (plugin.index) { await plugin.ready; await plugin.index.clear(); }
     }));
   new Setting(el).setName('Узнавать переименованные медиа по дате в имени')
-    .setDesc('Telegram называет файлы photo_1904@03-10-2026_09-46-36.jpg, а упорядочивание галереи (например, плагин Media Organizer) переименовывает их в 2026-10-03_09-46-36_001.webp. Включено: по дате в имени это один файл, ссылки на них в тексте не считаются различием, а файл не копируется повторно, даже если лежит в другой папке хранилища. После переключения история сверок сбрасывается.')
+    .setDesc('Telegram называет файлы photo_1904@03-10-2026_09-46-36.jpg, а упорядочивание галереи (например, плагин Media Organizer) переименовывает их в 2026-10-03_09-46-36_001.webp. Включено: файл узнаётся по дате и типу медиа (изображение, аудио, видео), поэтому фотография и голосовое сообщение с одинаковым временем не смешиваются. Ссылки на файл с тем же путём и датой не считаются различием, а файл не копируется повторно. После переключения история сверок сбрасывается.')
     .addToggle((t) => t.setValue(s.mediaByDate !== false).onChange(async (v) => {
       await save('mediaByDate', v);
       if (plugin.index) { await plugin.ready; await plugin.index.clear(); }
@@ -122,8 +122,11 @@ function renderSettingsForm(el, plugin, { redraw }) {
 
   group('Заметки');
   new Setting(el).setName('Порог склейки, секунд')
-    .setDesc('Сообщения, идущие подряд с меньшим интервалом, объединяются в один пост. 0: не склеивать.')
+    .setDesc('Сообщения, идущие подряд с меньшим интервалом, объединяются в один пост. 0: каждое сообщение становится отдельной заметкой.')
     .addText((t) => t.setValue(String(s.mergeThreshold)).onChange((v) => { const n = Number(v); if (Number.isFinite(n) && n >= 0) save('mergeThreshold', n); }));
+  new Setting(el).setName('Суффикс имени файла')
+    .setDesc('Добавляется в конец имени каждой заметки перед .md. Например, -telegram даст имя 2026-12-20 15-07-18-telegram.md. Пусто — без суффикса.')
+    .addText((t) => t.setPlaceholder('-telegram').setValue(s.fileNameSuffix || '').onChange((v) => save('fileNameSuffix', v.trim())));
   new Setting(el).setName('Формат даты в шапке')
     .setDesc('Пусто: «7 сентября 2026, 09:41». Иначе строка вида %d.%m.%Y %H:%M. Поддерживаются %d %m %Y %y %H %M %S %B %b.')
     .addText((t) => t.setPlaceholder('%d.%m.%Y %H:%M').setValue(s.dateFormat).onChange((v) => save('dateFormat', v)));
